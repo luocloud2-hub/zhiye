@@ -1,1 +1,33 @@
-打包配置
+name: Build iPhone reader
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ios.yml']
+permissions:
+  contents: read
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build for iPhone
+        run: |
+          set -eu
+          xcodebuild -project ZhiYe.xcodeproj -target ZhiYe -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/product" build
+          mkdir -p "$RUNNER_TEMP/package/Payload"
+          ditto "$RUNNER_TEMP/product/ZhiYe.app" "$RUNNER_TEMP/package/Payload/ZhiYe.app"
+          test -x "$RUNNER_TEMP/package/Payload/ZhiYe.app/ZhiYe"
+          info="$RUNNER_TEMP/package/Payload/ZhiYe.app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes:0' "$info")" = public.plain-text
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:1:LSItemContentTypes:0' "$info")" = com.adobe.pdf
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$info")" = true
+          cd "$RUNNER_TEMP/package"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/ZhiYe-unsigned.ipa" Payload
+          unzip -t "$GITHUB_WORKSPACE/ZhiYe-unsigned.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZhiYe-iPhone
+          path: ZhiYe-unsigned.ipa
+          if-no-files-found: error
