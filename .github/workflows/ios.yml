@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['.github/workflows/ios.yml']
+    paths: ['.github/workflows/ios.yml', 'ZhiYe/**', 'ZhiYe.xcodeproj/**', 'Tests/**']
 permissions:
   contents: read
 jobs:
@@ -12,6 +12,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Check text continuity and removal of selected books
+        run: |
+          swiftc ZhiYe/Library.swift Tests/ReaderChecks.swift -o "$RUNNER_TEMP/reader-checks"
+          "$RUNNER_TEMP/reader-checks"
       - name: Build for iPhone
         run: |
           set -eu

@@ -1,5 +1,11 @@
 import SwiftUI
 import PDFKit
+import UIKit
+
+struct ReaderJump: Equatable {
+    let page: Int
+    let id = UUID()
+}
 
 struct Reader: View {
     let book: Book
@@ -10,6 +16,7 @@ struct Reader: View {
     @State private var error: String?
     @State private var contents = false
     @State private var settings = false
+    @State private var jump: ReaderJump?
     @AppStorage("pointSize") private var size: Double = 20
     @AppStorage("night") private var night = false
     @Environment(\.colorScheme) private var scheme
@@ -19,8 +26,12 @@ struct Reader: View {
         _page = State(initialValue: UserDefaults.standard.integer(forKey: "page." + book.id))
         _marks = State(initialValue: UserDefaults.standard.array(forKey: "marks." + book.id) as? [Int] ?? [])
     }
-    private var total: Int { pdf?.pageCount ?? text?.pages.count ?? 0 }
-    private var chapter: String? { text?.chapters.last(where: { $0.page <= page })?.title }
+    private var total: Int { pdf?.pageCount ?? text?.pageOffsets.count ?? 0 }
+    private func go(_ target: Int) {
+        guard (0..<total).contains(target) else { return }
+        page = target
+        jump = ReaderJump(page: target)
+    }
     private var paper: Color {
         (night || scheme == .dark) ? Color(white: 0.10) : Color(red: 0.98, green: 0.96, blue: 0.90)
     }
@@ -28,28 +39,22 @@ struct Reader: View {
         VStack(spacing: 0) {
             if let error {
                 Text(error).padding().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let text, text.pages.indices.contains(page) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if let chapter { Text(chapter).font(.caption).foregroundStyle(.secondary) }
-                        Text(text.pages[page]).font(.system(size: size, design: .serif))
-                            .lineSpacing(size * 0.48).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }.padding(.horizontal, 22).padding(.vertical, 20)
-                }.id(page).background(paper)
+            } else if let text {
+                ContinuousText(text: text, size: size, key: "textOffset." + book.id,
+                               page: $page, jump: jump).background(paper)
             } else if let pdf {
-                PDFCanvas(document: pdf, page: $page)
+                PDFCanvas(document: pdf, page: $page, jump: jump)
             } else {
                 ProgressView("正在打开…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if total > 0 {
                 Divider()
                 HStack {
-                    Button { page -= 1 } label: { Label("上一页", systemImage: "chevron.left") }.disabled(page == 0)
+                    Button { go(page - 1) } label: { Label("上一页", systemImage: "chevron.left") }.disabled(page == 0)
                     Spacer()
                     Button("\(page + 1) / \(total)") { contents = true }.monospacedDigit()
                     Spacer()
-                    Button { page += 1 } label: { Label("下一页", systemImage: "chevron.right") }.disabled(page + 1 >= total)
+                    Button { go(page + 1) } label: { Label("下一页", systemImage: "chevron.right") }.disabled(page + 1 >= total)
                 }.font(.subheadline).padding(.horizontal, 18).frame(minHeight: 48)
             }
         }
@@ -72,20 +77,20 @@ struct Reader: View {
                 List {
                     if total > 1 {
                         Section("跳转页码") {
-                            Stepper("第 \(page + 1) 页", value: $page, in: 0...(total - 1))
-                            Slider(value: Binding(get: { Double(page) }, set: { page = Int($0.rounded()) }), in: 0...Double(total - 1), step: 1)
+                            Stepper("第 \(page + 1) 页", value: Binding(get: { page }, set: go), in: 0...(total - 1))
+                            Slider(value: Binding(get: { Double(page) }, set: { go(Int($0.rounded())) }), in: 0...Double(total - 1), step: 1)
                         }
                     }
                     Section("书签") {
                         if marks.isEmpty { Text("阅读时轻点书签图标，即可保存当前页。").foregroundStyle(.secondary) }
                         ForEach(marks.sorted(), id: \.self) { number in
-                            Button("第 \(number + 1) 页") { page = number; contents = false }
+                            Button("第 \(number + 1) 页") { go(number); contents = false }
                         }
                     }
                     if let text, !text.chapters.isEmpty {
                         Section("章节") {
                             ForEach(text.chapters.indices, id: \.self) { i in
-                                Button(text.chapters[i].title) { page = text.chapters[i].page; contents = false }
+                                Button(text.chapters[i].title) { go(text.chapters[i].page); contents = false }
                             }
                         }
                     }
@@ -109,7 +114,7 @@ struct Reader: View {
                 } else {
                     let url = book.url
                     let parsed = try await Task.detached(priority: .userInitiated) { try TextBook(url: url) }.value
-                    page = min(max(0, page), parsed.pages.count - 1); text = parsed
+                    page = min(max(0, page), parsed.pageOffsets.count - 1); text = parsed
                 }
             } catch { self.error = error.localizedDescription }
         }
@@ -120,19 +125,143 @@ struct Reader: View {
     }
 }
 
+final class ReadingTextView: UITextView {
+    var pendingOffset: Int?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let offset = pendingOffset, bounds.width > 0, bounds.height > 0,
+              textStorage.length > 0 else { return }
+        pendingOffset = nil
+        let target = NSRange(location: min(max(0, offset), textStorage.length - 1), length: 1)
+        layoutManager.ensureLayout(forCharacterRange: target)
+        let glyphs = layoutManager.glyphRange(forCharacterRange: target, actualCharacterRange: nil)
+        let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+        let limit = max(0, contentSize.height - bounds.height)
+        setContentOffset(CGPoint(x: 0, y: min(limit, max(0, rect.minY))), animated: false)
+    }
+    var firstCharacter: Int {
+        let point = CGPoint(x: textContainer.lineFragmentPadding + 1, y: max(0, contentOffset.y) + 1)
+        return layoutManager.characterIndex(for: point, in: textContainer, fractionOfDistanceBetweenInsertionPoints: nil)
+    }
+}
+
+struct ContinuousText: UIViewRepresentable {
+    let text: TextBook
+    let size: CGFloat
+    let key: String
+    @Binding var page: Int
+    let jump: ReaderJump?
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ContinuousText
+        var appliedSize: CGFloat = 0
+        var lastJump: UUID?
+        weak var view: ReadingTextView?
+        init(_ parent: ContinuousText) { self.parent = parent }
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard (scrollView.isDragging || scrollView.isDecelerating || scrollView.isTracking),
+                  let view, view.pendingOffset == nil else { return }
+            let offset = view.firstCharacter
+            let starts = parent.text.pageOffsets
+            var lower = 0, upper = starts.count
+            while lower < upper {
+                let middle = (lower + upper) / 2
+                if starts[middle] <= offset { lower = middle + 1 } else { upper = middle }
+            }
+            let current = max(0, lower - 1)
+            if parent.page != current { parent.page = current }
+        }
+        @objc func savePosition() {
+            guard let view, view.bounds.height > 0 else { return }
+            UserDefaults.standard.set(view.pendingOffset ?? view.firstCharacter, forKey: parent.key)
+        }
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) {
+            if !willDecelerate { savePosition() }
+        }
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { savePosition() }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> ReadingTextView {
+        let view = ReadingTextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.backgroundColor = .clear
+        view.textContainerInset = UIEdgeInsets(top: 18, left: 22, bottom: 22, right: 22)
+        view.contentInsetAdjustmentBehavior = .never
+        view.textContainer.lineFragmentPadding = 0
+        view.layoutManager.allowsNonContiguousLayout = true
+        view.text = text.bodyText
+        let fallback = text.pageOffsets[page]
+        view.pendingOffset = (UserDefaults.standard.object(forKey: key) as? Int) ?? fallback
+        view.delegate = context.coordinator
+        context.coordinator.view = view
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.savePosition),
+            name: UIApplication.willResignActiveNotification, object: nil)
+        return view
+    }
+    func updateUIView(_ view: ReadingTextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        if size != coordinator.appliedSize {
+            if view.pendingOffset == nil { view.pendingOffset = view.firstCharacter }
+            coordinator.appliedSize = size
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = size * 0.48
+            let descriptor = UIFont.systemFont(ofSize: size).fontDescriptor
+            let font = UIFont(descriptor: descriptor.withDesign(.serif) ?? descriptor, size: size)
+            view.textStorage.addAttributes([.font: font, .foregroundColor: UIColor.label, .paragraphStyle: paragraph],
+                range: NSRange(location: 0, length: view.textStorage.length))
+            view.setNeedsLayout()
+        }
+        if let jump, jump.id != coordinator.lastJump {
+            coordinator.lastJump = jump.id
+            view.pendingOffset = text.pageOffsets[jump.page]
+            view.setNeedsLayout()
+        }
+    }
+    static func dismantleUIView(_ view: ReadingTextView, coordinator: Coordinator) {
+        coordinator.savePosition()
+        NotificationCenter.default.removeObserver(coordinator)
+        view.delegate = nil
+    }
+}
+
 struct PDFCanvas: UIViewRepresentable {
     let document: PDFDocument
     @Binding var page: Int
+    let jump: ReaderJump?
+    final class Coordinator: NSObject {
+        var parent: PDFCanvas
+        var lastJump: UUID?
+        init(_ parent: PDFCanvas) { self.parent = parent }
+        @objc func changed(_ notification: Notification) {
+            guard let view = notification.object as? PDFView else { return }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view, let current = view.currentPage else { return }
+                let index = self.parent.document.index(for: current)
+                if index < self.parent.document.pageCount, self.parent.page != index { self.parent.page = index }
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
-        view.displayMode = .singlePage
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
         view.document = document
         view.autoScales = true
         if let target = document.page(at: page) { view.go(to: target) }
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.changed(_:)),
+            name: .PDFViewPageChanged, object: view)
         return view
     }
     func updateUIView(_ view: PDFView, context: Context) {
-        guard let target = document.page(at: page), view.currentPage !== target else { return }
+        context.coordinator.parent = self
+        guard let jump, context.coordinator.lastJump != jump.id, let target = document.page(at: jump.page) else { return }
+        context.coordinator.lastJump = jump.id
         view.go(to: target)
+    }
+    static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
+        NotificationCenter.default.removeObserver(coordinator)
     }
 }

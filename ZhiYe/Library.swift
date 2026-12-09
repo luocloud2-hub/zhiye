@@ -36,6 +36,16 @@ enum Shelf {
                 return files.first(where: { ["txt","pdf"].contains($0.pathExtension.lowercased()) }).map(Book.init(url:))
             }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
+    static func remove(_ book: Book) throws {
+        let folder = book.url.deletingLastPathComponent()
+        guard folder.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try FileManager.default.removeItem(at: folder)
+        let defaults = UserDefaults.standard
+        for prefix in ["page.", "marks.", "textOffset."] { defaults.removeObject(forKey: prefix + book.id) }
+        if defaults.string(forKey: "recent") == book.id { defaults.removeObject(forKey: "recent") }
+    }
     static func add(_ source: URL) throws -> Book {
         let access = source.startAccessingSecurityScopedResource()
         defer { if access { source.stopAccessingSecurityScopedResource() } }
@@ -80,14 +90,25 @@ enum Shelf {
 }
 
 struct TextBook {
-    var pages: [String] = []
+    var bodyText = ""
+    var pageOffsets: [Int] = []
     var chapters: [(title: String, page: Int)] = []
     init(url: URL) throws {
         var buffer = ""
         var length = 0
+        var utf16Length = 0
+        var separator = ""
         let pattern = try NSRegularExpression(pattern: #"^(第[〇零一二三四五六七八九十百千万两0-9０-９]+[章节卷回部篇]|序章|序言|楔子|尾声|后记|chapter\s+\d+)"#, options: .caseInsensitive)
         func flush() {
-            if !buffer.isEmpty { pages.append(buffer); buffer = ""; length = 0 }
+            guard !buffer.isEmpty else { return }
+            bodyText += separator
+            utf16Length += separator.utf16.count
+            pageOffsets.append(utf16Length)
+            bodyText += buffer
+            utf16Length += buffer.utf16.count
+            buffer = ""
+            length = 0
+            separator = "\n\n"
         }
         let text = try String(contentsOf: url, encoding: .utf8)
         for raw in text.split(whereSeparator: \.isNewline) {
@@ -95,19 +116,19 @@ struct TextBook {
             guard !line.isEmpty else { continue }
             if line.utf16.count <= 90, pattern.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil {
                 flush()
-                chapters.append((line, pages.count))
+                chapters.append((line, pageOffsets.count))
             }
             if length > 0 {
                 if length + line.utf16.count > 850 { flush() }
                 else { buffer += "\n\n"; length += 2 }
             }
             for char in line {
-                if length >= 850 { flush() }
+                if length >= 850 { flush(); separator = "" }
                 buffer.append(char)
                 length += 1
             }
         }
         flush()
-        if pages.isEmpty { throw ReaderError.text }
+        if pageOffsets.isEmpty { throw ReaderError.text }
     }
 }
