@@ -1,4 +1,6 @@
 import Foundation
+import PDFKit
+import CoreText
 
 @main struct ReaderChecks {
     static func main() throws {
@@ -21,6 +23,18 @@ import Foundation
         precondition((text.bodyText as NSString).substring(from: start).hasPrefix(chapter))
         precondition(text.pageOffsets == Array(Set(text.pageOffsets)).sorted())
 
+        let catalog = ReaderSection.catalog(for: text)
+        let repeated = try ReaderSearchResult.searchText("春", text: text, sections: catalog)
+        let bodyMatch = try ReaderSearchResult.searchText("尾段", text: text, sections: catalog)
+        precondition(repeated.sections.map(\.title) == ["第一章 山"])
+        precondition(bodyMatch.sections.map(\.page) == [text.chapters[1].page])
+        let plainURL = directory.appendingPathComponent("plain.txt")
+        try (String(repeating: "x", count: 849) + "Needle").write(to: plainURL, atomically: true, encoding: .utf8)
+        let plain = try TextBook(url: plainURL)
+        let crossPage = try ReaderSearchResult.searchText("needle", text: plain, sections: ReaderSection.catalog(for: plain))
+        precondition(crossPage.sections.map(\.page) == [0])
+        try checkPDF(directory)
+
         let selected = try [first, second].map { try Shelf.add($0) }
         let retained = try Shelf.add(third)
         defer { try? Shelf.remove(retained) }
@@ -38,5 +52,40 @@ import Foundation
         precondition(UserDefaults.standard.integer(forKey: "textOffset." + retained.id) == 17)
         for file in [first, second, third] { precondition(FileManager.default.fileExists(atPath: file.path)) }
         print("Passed reader continuity, UTF-16 chapter offsets and selective library removal checks.")
+    }
+
+    static func checkPDF(_ directory: URL) throws {
+        let url = directory.appendingPathComponent("sample.pdf")
+        var bounds = CGRect(x: 0, y: 0, width: 400, height: 600)
+        let context = CGContext(url as CFURL, mediaBox: &bounds, nil)!
+        let font = CTFontCreateWithName("Helvetica" as CFString, 14, nil)
+        for lines in [["Opening", "Secret keyword"], ["Another keyword", "Ending"]] {
+            context.beginPDFPage(nil)
+            for (index, string) in lines.enumerated() {
+                context.textPosition = CGPoint(x: 20, y: 500 - index * 200)
+                let line = NSAttributedString(string: string, attributes: [.init(kCTFontAttributeName as String): font])
+                CTLineDraw(CTLineCreateWithAttributedString(line), context)
+            }
+            context.endPDFPage()
+        }
+        context.closePDF()
+        let pdf = PDFDocument(url: url)!
+        let fallback = ReaderSection.catalog(for: pdf)
+        let pageHits = try ReaderSearchResult.searchPDF("keyword", document: pdf, sections: fallback)
+        precondition(pageHits.sections.map(\.page) == [0, 1])
+        let root = PDFOutline()
+        for (index, y) in [550, 350].enumerated() {
+            let outline = PDFOutline()
+            outline.label = "Part \(index + 1)"
+            outline.destination = PDFDestination(page: pdf.page(at: 0)!, at: CGPoint(x: 0, y: y))
+            root.insertChild(outline, at: index)
+        }
+        pdf.outlineRoot = root
+        let catalog = ReaderSection.catalog(for: pdf)
+        let chapters = try ReaderSearchResult.searchPDF("KEYWORD", document: pdf, sections: catalog)
+        precondition(chapters.sections.map(\.title) == ["Part 2"])
+        precondition(chapters.sections[0].point?.y == 350)
+        let missing = try ReaderSearchResult.searchPDF("absent", document: pdf, sections: catalog)
+        precondition(missing.hasText && missing.sections.isEmpty)
     }
 }

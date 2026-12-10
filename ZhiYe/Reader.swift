@@ -4,7 +4,13 @@ import UIKit
 
 struct ReaderJump: Equatable {
     let page: Int
+    var point: CGPoint? = nil
     let id = UUID()
+}
+
+private enum ReaderPanel: Int, Identifiable {
+    case contents, size, search
+    var id: Int { rawValue }
 }
 
 struct Reader: View {
@@ -14,8 +20,9 @@ struct Reader: View {
     @State private var page: Int
     @State private var marks: [Int]
     @State private var error: String?
-    @State private var contents = false
-    @State private var settings = false
+    @State private var panel: ReaderPanel?
+    @State private var sections: [ReaderSection] = []
+    @State private var pdfZoom: Double = 1
     @State private var jump: ReaderJump?
     @AppStorage("pointSize") private var size: Double = 20
     @AppStorage("night") private var night = false
@@ -43,19 +50,19 @@ struct Reader: View {
                 ContinuousText(text: text, size: size, key: "textOffset." + book.id,
                                page: $page, jump: jump).background(paper)
             } else if let pdf {
-                PDFCanvas(document: pdf, page: $page, jump: jump)
+                PDFCanvas(document: pdf, page: $page, jump: jump, zoom: pdfZoom)
             } else {
                 ProgressView("正在打开…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if total > 0 {
                 Divider()
-                HStack {
-                    Button { go(page - 1) } label: { Label("上一页", systemImage: "chevron.left") }.disabled(page == 0)
-                    Spacer()
-                    Button("\(page + 1) / \(total)") { contents = true }.monospacedDigit()
-                    Spacer()
-                    Button { go(page + 1) } label: { Label("下一页", systemImage: "chevron.right") }.disabled(page + 1 >= total)
-                }.font(.subheadline).padding(.horizontal, 18).frame(minHeight: 48)
+                HStack(spacing: 0) {
+                    footerButton("目录", "list.bullet") { panel = .contents }
+                    footerButton(book.isPDF ? "缩放" : "字号", "textformat.size") { panel = .size }
+                    footerButton("模式", night ? "moon.fill" : "circle.lefthalf.filled") { night.toggle() }
+                        .accessibilityValue(night ? "夜间" : "跟随系统")
+                    footerButton("搜索", "magnifyingglass") { panel = .search }
+                }
             }
         }
         .preferredColorScheme(night ? .dark : nil)
@@ -65,63 +72,154 @@ struct Reader: View {
                 Button { toggleMark() } label: {
                     Label(marks.contains(page) ? "移除当前书签" : "添加书签", systemImage: marks.contains(page) ? "bookmark.fill" : "bookmark")
                 }.disabled(total == 0)
-                Menu {
-                    Button("目录与书签") { contents = true }.disabled(total == 0)
-                    if !book.isPDF { Button("调整字号") { settings = true } }
-                    Button(night ? "跟随系统外观" : "夜间模式") { night.toggle() }
-                } label: { Label("阅读选项", systemImage: "ellipsis.circle") }
             }
         }
-        .sheet(isPresented: $contents) {
-            NavigationStack {
-                List {
-                    if total > 1 {
-                        Section("跳转页码") {
-                            Stepper("第 \(page + 1) 页", value: Binding(get: { page }, set: go), in: 0...(total - 1))
-                            Slider(value: Binding(get: { Double(page) }, set: { go(Int($0.rounded())) }), in: 0...Double(total - 1), step: 1)
-                        }
-                    }
-                    Section("书签") {
-                        if marks.isEmpty { Text("阅读时轻点书签图标，即可保存当前页。").foregroundStyle(.secondary) }
-                        ForEach(marks.sorted(), id: \.self) { number in
-                            Button("第 \(number + 1) 页") { go(number); contents = false }
-                        }
-                    }
-                    if let text, !text.chapters.isEmpty {
-                        Section("章节") {
-                            ForEach(text.chapters.indices, id: \.self) { i in
-                                Button(text.chapters[i].title) { go(text.chapters[i].page); contents = false }
+        .sheet(item: $panel) { selected in
+            switch selected {
+            case .contents:
+                NavigationStack {
+                    List {
+                        if total > 1 {
+                            Section("跳转页码") {
+                                Stepper("第 \(page + 1) 页", value: Binding(get: { page }, set: go), in: 0...(total - 1))
+                                Slider(value: Binding(get: { Double(page) }, set: { go(Int($0.rounded())) }), in: 0...Double(total - 1), step: 1)
                             }
                         }
+                        Section("书签") {
+                            if marks.isEmpty { Text("阅读时轻点书签图标，即可保存当前页。").foregroundStyle(.secondary) }
+                            ForEach(marks.sorted(), id: \.self) { number in
+                                Button("第 \(number + 1) 页") { go(number); panel = nil }
+                            }
+                        }
+                        Section("章节") {
+                            ForEach(sections) { section in
+                                Button(section.title) { open(section) }
+                            }
+                        }
+                    }.navigationTitle("目录与书签")
+                    .toolbar { Button("完成") { panel = nil } }
+                }
+            case .size:
+                VStack(alignment: .leading, spacing: 24) {
+                    if book.isPDF {
+                        Text("PDF 页面缩放").font(.headline)
+                        Stepper("\(Int((pdfZoom * 100).rounded()))%", value: $pdfZoom, in: 1...3, step: 0.25)
+                    } else {
+                        Text("正文字号").font(.headline)
+                        Stepper("\(Int(size)) 磅", value: $size, in: 14...34, step: 1)
+                        Text("山间明月，案上一卷。").font(.system(size: size, design: .serif))
                     }
-                }.navigationTitle("目录与书签")
-                .toolbar { Button("完成") { contents = false } }
+                }.padding(24).presentationDetents([.height(220)])
+            case .search:
+                ChapterSearch(text: text, url: book.url, sections: sections, onSelect: open)
             }
-        }
-        .sheet(isPresented: $settings) {
-            VStack(alignment: .leading, spacing: 24) {
-                Text("正文字号").font(.headline)
-                Stepper("\(Int(size)) 磅", value: $size, in: 14...34, step: 1)
-                Text("山间明月，案上一卷。").font(.system(size: size, design: .serif))
-            }.padding(24).presentationDetents([.height(220)])
         }
         .onChange(of: page) { value in UserDefaults.standard.set(value, forKey: "page." + book.id) }
         .task {
             do {
                 if book.isPDF {
                     guard let doc = PDFDocument(url: book.url), doc.pageCount > 0 else { throw ReaderError.pdf }
+                    sections = ReaderSection.catalog(for: doc)
                     page = min(max(0, page), doc.pageCount - 1); pdf = doc
                 } else {
                     let url = book.url
                     let parsed = try await Task.detached(priority: .userInitiated) { try TextBook(url: url) }.value
+                    sections = ReaderSection.catalog(for: parsed)
                     page = min(max(0, page), parsed.pageOffsets.count - 1); text = parsed
                 }
             } catch { self.error = error.localizedDescription }
         }
     }
+    private func open(_ section: ReaderSection) {
+        page = section.page
+        jump = ReaderJump(page: section.page, point: section.point)
+        panel = nil
+    }
+    private func footerButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.body)
+                Text(title).font(.caption)
+            }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
     private func toggleMark() {
         if marks.contains(page) { marks.removeAll { $0 == page } } else { marks.append(page) }
         UserDefaults.standard.set(marks, forKey: "marks." + book.id)
+    }
+}
+
+private struct ChapterSearch: View {
+    let text: TextBook?
+    let url: URL
+    let sections: [ReaderSection]
+    let onSelect: (ReaderSection) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var completed = ""
+    @State private var result = ReaderSearchResult()
+    @State private var failure: String?
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("输入全文关键词", text: $query)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .submitLabel(.search)
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .accessibilityLabel("清空搜索")
+                    }
+                }.padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10)).padding()
+                if term.isEmpty {
+                    Spacer()
+                } else if completed != term {
+                    ProgressView("正在搜索…")
+                    Spacer()
+                } else if let failure {
+                    Text(failure).foregroundStyle(.secondary)
+                    Spacer()
+                } else if result.sections.isEmpty {
+                    Text(result.hasText ? "没有找到包含该关键词的目录项" : "这份 PDF 没有可搜索的文本")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                } else {
+                    List(result.sections) { section in
+                        Button { onSelect(section) } label: {
+                            HStack {
+                                Text(section.title)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }.listStyle(.plain)
+                }
+            }
+            .navigationTitle("全文搜索").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() } }
+            .task(id: term) {
+                let keyword = term
+                completed = ""
+                failure = nil
+                guard !keyword.isEmpty else { return }
+                do {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    let matches = try await ReaderSearchResult.search(keyword, text: text, pdfURL: url, sections: sections)
+                    try Task.checkCancellation()
+                    result = matches
+                } catch is CancellationError { return }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    failure = error.localizedDescription
+                }
+                completed = keyword
+            }
+        }
     }
 }
 
@@ -230,9 +328,11 @@ struct PDFCanvas: UIViewRepresentable {
     let document: PDFDocument
     @Binding var page: Int
     let jump: ReaderJump?
+    let zoom: Double
     final class Coordinator: NSObject {
         var parent: PDFCanvas
         var lastJump: UUID?
+        var appliedZoom: Double = 1
         init(_ parent: PDFCanvas) { self.parent = parent }
         @objc func changed(_ notification: Notification) {
             guard let view = notification.object as? PDFView else { return }
@@ -257,9 +357,15 @@ struct PDFCanvas: UIViewRepresentable {
     }
     func updateUIView(_ view: PDFView, context: Context) {
         context.coordinator.parent = self
+        if context.coordinator.appliedZoom != zoom, view.scaleFactorForSizeToFit > 0 {
+            context.coordinator.appliedZoom = zoom
+            view.autoScales = zoom == 1
+            if zoom != 1 { view.scaleFactor = view.scaleFactorForSizeToFit * CGFloat(zoom) }
+        }
         guard let jump, context.coordinator.lastJump != jump.id, let target = document.page(at: jump.page) else { return }
         context.coordinator.lastJump = jump.id
-        view.go(to: target)
+        if let point = jump.point { view.go(to: PDFDestination(page: target, at: point)) }
+        else { view.go(to: target) }
     }
     static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
