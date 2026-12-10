@@ -43,7 +43,7 @@ enum Shelf {
         }
         try FileManager.default.removeItem(at: folder)
         let defaults = UserDefaults.standard
-        for prefix in ["page.", "marks.", "textOffset."] { defaults.removeObject(forKey: prefix + book.id) }
+        for prefix in ["page.", "marks.", "textOffset.", "search."] { defaults.removeObject(forKey: prefix + book.id) }
         if defaults.string(forKey: "recent") == book.id { defaults.removeObject(forKey: "recent") }
     }
     static func add(_ source: URL) throws -> Book {
@@ -139,6 +139,26 @@ struct ReaderSection: Identifiable {
     let page: Int
     var point: CGPoint? = nil
 
+    // Catalogs are ordered by page and, for PDF outlines, from top to bottom.
+    static func current(in sections: [Self], page: Int, y: CGFloat? = nil) -> Self? {
+        var low = 0
+        var high = sections.count
+        while low < high {
+            let mid = (low + high) / 2
+            let entry = sections[mid]
+            let reached: Bool
+            if entry.page != page {
+                reached = entry.page < page
+            } else if let y, let point = entry.point {
+                reached = point.y + 1 >= y
+            } else {
+                reached = true
+            }
+            if reached { low = mid + 1 } else { high = mid }
+        }
+        return sections.isEmpty ? nil : sections[max(0, low - 1)]
+    }
+
     static func catalog(for text: TextBook) -> [Self] {
         if text.chapters.isEmpty {
             return pages(text.pageOffsets.count)
@@ -177,6 +197,50 @@ struct ReaderSection: Identifiable {
         }
         if entries[0].page > 0 { entries.insert(Self(id: -1, title: "开篇", page: 0), at: 0) }
         return entries
+    }
+}
+
+struct SavedReaderSearch: Codable {
+    var query = ""
+    var completedTerm: String?
+    var sectionIDs: [Int] = []
+    var hasText = false
+    var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    static func load(bookID: String) -> Self {
+        guard let data = UserDefaults.standard.data(forKey: "search." + bookID),
+              let saved = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        return saved
+    }
+
+    func save(bookID: String) {
+        let key = "search." + bookID
+        if query.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    mutating func edit(_ newQuery: String) {
+        query = newQuery
+        if completedTerm != term {
+            completedTerm = nil
+            sectionIDs = []
+            hasText = false
+        }
+    }
+
+    mutating func finish(_ result: ReaderSearchResult, for keyword: String) {
+        guard !keyword.isEmpty, keyword == term else { return }
+        completedTerm = keyword
+        sectionIDs = result.sections.map(\.id)
+        hasText = result.hasText
+    }
+
+    func matches(in sections: [ReaderSection]) -> [ReaderSection] {
+        let ids = Set(sectionIDs)
+        return sections.filter { ids.contains($0.id) }
     }
 }
 

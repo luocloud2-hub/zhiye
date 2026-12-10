@@ -22,6 +22,9 @@ struct Reader: View {
     @State private var error: String?
     @State private var panel: ReaderPanel?
     @State private var sections: [ReaderSection] = []
+    @State private var savedSearch = SavedReaderSearch()
+    @State private var contentsSectionID: Int?
+    @State private var pdfViewport = PDFViewport()
     @State private var pdfZoom: Double = 1
     @State private var jump: ReaderJump?
     @AppStorage("pointSize") private var size: Double = 20
@@ -37,6 +40,9 @@ struct Reader: View {
     private func go(_ target: Int) {
         guard (0..<total).contains(target) else { return }
         page = target
+        if panel == .contents {
+            contentsSectionID = ReaderSection.current(in: sections, page: target, y: .infinity)?.id
+        }
         jump = ReaderJump(page: target)
     }
     private var paper: Color {
@@ -50,14 +56,14 @@ struct Reader: View {
                 ContinuousText(text: text, size: size, key: "textOffset." + book.id,
                                page: $page, jump: jump).background(paper)
             } else if let pdf {
-                PDFCanvas(document: pdf, page: $page, jump: jump, zoom: pdfZoom)
+                PDFCanvas(document: pdf, page: $page, jump: jump, zoom: pdfZoom, viewport: pdfViewport)
             } else {
                 ProgressView("正在打开…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             if total > 0 {
                 Divider()
                 HStack(spacing: 0) {
-                    footerButton("目录", "list.bullet") { panel = .contents }
+                    footerButton("目录", "list.bullet", action: openContents)
                     footerButton(book.isPDF ? "缩放" : "字号", "textformat.size") { panel = .size }
                     footerButton("模式", night ? "moon.fill" : "circle.lefthalf.filled") { night.toggle() }
                         .accessibilityValue(night ? "夜间" : "跟随系统")
@@ -77,28 +83,7 @@ struct Reader: View {
         .sheet(item: $panel) { selected in
             switch selected {
             case .contents:
-                NavigationStack {
-                    List {
-                        if total > 1 {
-                            Section("跳转页码") {
-                                Stepper("第 \(page + 1) 页", value: Binding(get: { page }, set: go), in: 0...(total - 1))
-                                Slider(value: Binding(get: { Double(page) }, set: { go(Int($0.rounded())) }), in: 0...Double(total - 1), step: 1)
-                            }
-                        }
-                        Section("书签") {
-                            if marks.isEmpty { Text("阅读时轻点书签图标，即可保存当前页。").foregroundStyle(.secondary) }
-                            ForEach(marks.sorted(), id: \.self) { number in
-                                Button("第 \(number + 1) 页") { go(number); panel = nil }
-                            }
-                        }
-                        Section("章节") {
-                            ForEach(sections) { section in
-                                Button(section.title) { open(section) }
-                            }
-                        }
-                    }.navigationTitle("目录与书签")
-                    .toolbar { Button("完成") { panel = nil } }
-                }
+                contentsPanel
             case .size:
                 VStack(alignment: .leading, spacing: 24) {
                     if book.isPDF {
@@ -111,11 +96,12 @@ struct Reader: View {
                     }
                 }.padding(24).presentationDetents([.height(220)])
             case .search:
-                ChapterSearch(text: text, url: book.url, sections: sections, onSelect: open)
+                ChapterSearch(text: text, book: book, sections: sections, saved: $savedSearch, onSelect: open)
             }
         }
         .onChange(of: page) { value in UserDefaults.standard.set(value, forKey: "page." + book.id) }
         .task {
+            savedSearch = SavedReaderSearch.load(bookID: book.id)
             do {
                 if book.isPDF {
                     guard let doc = PDFDocument(url: book.url), doc.pageCount > 0 else { throw ReaderError.pdf }
@@ -129,6 +115,52 @@ struct Reader: View {
                 }
             } catch { self.error = error.localizedDescription }
         }
+    }
+    private var contentsPanel: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List {
+                    if total > 1 {
+                        Section("跳转页码") {
+                            Stepper("第 \(page + 1) 页", value: Binding(get: { page }, set: go), in: 0...(total - 1))
+                            Slider(value: Binding(get: { Double(page) }, set: { go(Int($0.rounded())) }), in: 0...Double(total - 1), step: 1)
+                        }
+                    }
+                    Section("书签") {
+                        if marks.isEmpty { Text("阅读时轻点书签图标，即可保存当前页。").foregroundStyle(.secondary) }
+                        ForEach(marks.sorted(), id: \.self) { number in
+                            Button("第 \(number + 1) 页") { go(number); panel = nil }
+                        }
+                    }
+                    Section("章节") {
+                        ForEach(sections) { section in
+                            Button { open(section) } label: {
+                                HStack {
+                                    Text(section.title)
+                                    Spacer()
+                                    if section.id == contentsSectionID {
+                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                    }
+                                }.contentShape(Rectangle())
+                            }
+                            .accessibilityAddTraits(section.id == contentsSectionID ? .isSelected : [])
+                            .id("chapter-\(section.id)")
+                        }
+                    }
+                }
+                .onAppear {
+                    guard let id = contentsSectionID else { return }
+                    DispatchQueue.main.async { proxy.scrollTo("chapter-\(id)", anchor: .center) }
+                }
+            }
+            .navigationTitle("目录与书签")
+            .toolbar { Button("完成") { panel = nil } }
+        }
+    }
+    private func openContents() {
+        let position = pdfViewport.position
+        contentsSectionID = ReaderSection.current(in: sections, page: position?.page ?? page, y: position?.y)?.id
+        panel = .contents
     }
     private func open(_ section: ReaderSection) {
         page = section.page
@@ -153,43 +185,47 @@ struct Reader: View {
 
 private struct ChapterSearch: View {
     let text: TextBook?
-    let url: URL
+    let book: Book
     let sections: [ReaderSection]
+    @Binding var saved: SavedReaderSearch
     let onSelect: (ReaderSection) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var query = ""
-    @State private var completed = ""
-    @State private var result = ReaderSearchResult()
     @State private var failure: String?
-    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var term: String { saved.term }
+
+    private func edit(_ query: String) {
+        saved.edit(query)
+        saved.save(bookID: book.id)
+        failure = nil
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("输入全文关键词", text: $query)
+                    TextField("输入全文关键词", text: Binding(get: { saved.query }, set: edit))
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.search)
-                    if !query.isEmpty {
-                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    if !saved.query.isEmpty {
+                        Button { edit("") } label: { Image(systemName: "xmark.circle.fill") }
                             .accessibilityLabel("清空搜索")
                     }
                 }.padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10)).padding()
                 if term.isEmpty {
                     Spacer()
-                } else if completed != term {
-                    ProgressView("正在搜索…")
-                    Spacer()
                 } else if let failure {
                     Text(failure).foregroundStyle(.secondary)
                     Spacer()
-                } else if result.sections.isEmpty {
-                    Text(result.hasText ? "没有找到包含该关键词的目录项" : "这份 PDF 没有可搜索的文本")
+                } else if saved.completedTerm != term {
+                    ProgressView("正在搜索…")
+                    Spacer()
+                } else if saved.sectionIDs.isEmpty {
+                    Text(saved.hasText ? "没有找到包含该关键词的目录项" : "这份 PDF 没有可搜索的文本")
                         .foregroundStyle(.secondary)
                     Spacer()
                 } else {
-                    List(result.sections) { section in
+                    List(saved.matches(in: sections)) { section in
                         Button { onSelect(section) } label: {
                             HStack {
                                 Text(section.title)
@@ -204,20 +240,20 @@ private struct ChapterSearch: View {
             .toolbar { Button("完成") { dismiss() } }
             .task(id: term) {
                 let keyword = term
-                completed = ""
                 failure = nil
-                guard !keyword.isEmpty else { return }
+                guard !keyword.isEmpty, saved.completedTerm != keyword else { return }
                 do {
                     try await Task.sleep(nanoseconds: 250_000_000)
-                    let matches = try await ReaderSearchResult.search(keyword, text: text, pdfURL: url, sections: sections)
+                    let matches = try await ReaderSearchResult.search(keyword, text: text, pdfURL: book.url, sections: sections)
                     try Task.checkCancellation()
-                    result = matches
+                    guard keyword == saved.term else { return }
+                    saved.finish(matches, for: keyword)
+                    saved.save(bookID: book.id)
                 } catch is CancellationError { return }
                 catch {
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, keyword == saved.term else { return }
                     failure = error.localizedDescription
                 }
-                completed = keyword
             }
         }
     }
@@ -324,11 +360,23 @@ struct ContinuousText: UIViewRepresentable {
     }
 }
 
-struct PDFCanvas: UIViewRepresentable {
+private final class PDFViewport {
+    weak var view: PDFView?
+
+    var position: (page: Int, y: CGFloat)? {
+        guard let view, let document = view.document, !view.bounds.isEmpty else { return nil }
+        let top = CGPoint(x: view.bounds.midX, y: view.bounds.minY + 1)
+        guard let page = view.page(for: top, nearest: true) else { return nil }
+        return (document.index(for: page), view.convert(top, to: page).y)
+    }
+}
+
+private struct PDFCanvas: UIViewRepresentable {
     let document: PDFDocument
     @Binding var page: Int
     let jump: ReaderJump?
     let zoom: Double
+    let viewport: PDFViewport
     final class Coordinator: NSObject {
         var parent: PDFCanvas
         var lastJump: UUID?
@@ -346,6 +394,7 @@ struct PDFCanvas: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
+        viewport.view = view
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.document = document

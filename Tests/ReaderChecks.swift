@@ -34,6 +34,28 @@ import CoreText
         let crossPage = try ReaderSearchResult.searchText("needle", text: plain, sections: ReaderSection.catalog(for: plain))
         precondition(crossPage.sections.map(\.page) == [0])
         try checkPDF(directory)
+        let searchBookID = UUID().uuidString
+        var saved = SavedReaderSearch()
+        saved.edit(" 尾段 ")
+        saved.finish(bodyMatch, for: "尾段")
+        saved.save(bookID: searchBookID)
+        saved = SavedReaderSearch.load(bookID: searchBookID)
+        precondition(saved.query == " 尾段 " && saved.completedTerm == "尾段")
+        precondition(saved.matches(in: catalog).map(\.id) == bodyMatch.sections.map(\.id))
+        precondition(SavedReaderSearch.load(bookID: UUID().uuidString).query.isEmpty)
+        saved.edit("不存在")
+        saved.finish(bodyMatch, for: "尾段")
+        precondition(saved.completedTerm == nil && saved.sectionIDs.isEmpty)
+        saved.finish(ReaderSearchResult(hasText: true), for: "不存在")
+        saved.save(bookID: searchBookID)
+        let emptyHit = SavedReaderSearch.load(bookID: searchBookID)
+        precondition(emptyHit.completedTerm == "不存在" && emptyHit.sectionIDs.isEmpty && emptyHit.hasText)
+        saved.edit("")
+        saved.save(bookID: searchBookID)
+        precondition(SavedReaderSearch.load(bookID: searchBookID).query.isEmpty)
+        precondition(ReaderSection.current(in: catalog, page: text.chapters[1].page - 1)?.title == "第一章 山")
+        precondition(ReaderSection.current(in: catalog, page: text.chapters[1].page)?.title == chapter)
+        precondition(ReaderSection.current(in: ReaderSection.catalog(for: plain), page: 1)?.page == 1)
 
         let selected = try [first, second].map { try Shelf.add($0) }
         let retained = try Shelf.add(third)
@@ -82,6 +104,9 @@ import CoreText
         }
         pdf.outlineRoot = root
         let catalog = ReaderSection.catalog(for: pdf)
+        precondition(ReaderSection.current(in: catalog, page: 0, y: 460)?.title == "Part 1")
+        precondition(ReaderSection.current(in: catalog, page: 0, y: 340)?.title == "Part 2")
+        precondition(ReaderSection.current(in: catalog, page: 1, y: 500)?.title == "Part 2")
         let chapters = try ReaderSearchResult.searchPDF("KEYWORD", document: pdf, sections: catalog)
         precondition(chapters.sections.map(\.title) == ["Part 2"])
         precondition(chapters.sections[0].point?.y == 350)
